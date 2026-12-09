@@ -43,13 +43,30 @@ def render_csv(release):
     return buffer.getvalue()
 
 
-def allocation(run_id, capacity):
+def allocation(run_id, capacity, lineage_key="default", renumber_map_id=None, actor_id=None):
     released = publication(run_id)
     plan = handoff.plan(released["artifact"]["records"], capacity)
+    # Persist (or idempotently reuse) the frozen dispatch version so the
+    # capacity readback also returns the dispatch version and its orders.
+    from src.services import dispatch as dispatch_service
+
+    dispatch_version = dispatch_service.ensure_version(
+        run_id=run_id,
+        released=released,
+        plan=plan,
+        capacity=capacity,
+        lineage_key=lineage_key,
+        map_id=renumber_map_id,
+        actor_id=actor_id,
+    )
     return {
         **plan,
         "capacity": capacity,
         "release_id": released["release_id"],
         "dataset_sha256": released["dataset_sha256"],
         "action": released["handoff"]["action"],
+        # 回读门槛：冻结在发布里的复核结论（阈值、观测值、是否合格、动作）。
+        "gate": released["handoff"],
+        # 回读派工版本：按本发布+容量冻结的版本，重复读取/重跑返回同一版本。
+        "dispatch_version": dispatch_version,
     }

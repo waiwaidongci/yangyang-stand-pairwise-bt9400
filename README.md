@@ -79,6 +79,33 @@ Bradley–Terry 用两个谱架的系数差经 Logistic 链接得到先修概率
 
 设备管理员审批后以当班维修位数 `capacity` 获取清单。各声部内部按模型优先级和排练临近程度排序，按声部轮流放出工单，避免单个声部占满席位。容量为五时，若各声部有货，前四席应覆盖四声部；零席仍回传待修和待复比编号。
 
+### 谱架换号不变性
+
+谱架正式换号只改编号、不增证据时，复核结论必须与换号前完全一致。`domain/algorithm.py` 的留出分组不再按谱架字符串的字典序排列，而是按观测 `id` 排序后的证据首次出现顺序给无序配对分配稳定组号，再用固定种子做分组留出；谱架列顺序同样取证据首次出现顺序。因此任意重命名（包括新编号字典序整体反转）下，留出的比票、`holdout_pair_log_loss`、门槛结论、单件排名和轮转送修名单在映射回原编号后逐行相同。200 张票一批的复核在本机约 0.1 秒完成，连续 8 次重跑结果一致。
+
+### 换号映射、派工版本与维修单
+
+换号后由分析员或审核员登记官方映射 `POST /api/stand-renumber-maps`（`{name, mappings: {"原编号": "新编号"}}`），可 `GET` 列表或 `GET /api/stand-renumber-maps/{id}` 回读。映射与声部/排练倒计时档案共同构成跨编号的同一谱架身份。
+
+审批通过后，`GET /api/runs/{id}/release/stand-repair-priority?capacity=5` 的响应在原有轮转计划之外增加：
+
+- `gate`：冻结在发布里的门槛回读（`metric`、`threshold`、`observed`、`eligible`、`action`、`review_ids`）；
+- `dispatch_version`：按“发布 + 容量”幂等冻结的派工版本（`version_no` 在同一 `lineage_key` 内递增，默认谱系 `default`，可用查询参数 `lineage_key`、`renumber_map_id` 关联换号映射）。重复读取或连续重跑 8 次返回同一版本、同一批工单，不会把同一谱架重复列架。
+
+派工版本与维修单生命周期接口（analyst/reviewer 可写，reader 只读）：
+
+| 方法与路径 | 作用 |
+|---|---|
+| `POST /api/runs/{run_id}/dispatch-versions` | 按 `{capacity, lineage_key?, renumber_map_id?}` 显式取得/创建派工版本（重复请求幂等） |
+| `GET /api/dispatch-versions?lineage_key=&run_id=` | 列出版本及工单/签收计数 |
+| `GET /api/dispatch-versions/{version_id}` | 回读版本、全部维修单、被结转的已签收单和门槛快照 |
+| `POST /api/dispatch-versions/{version_id}/prepare` | 整版或按 `{order_ids}` 把工单标记为已备料（`planned → prepared`） |
+| `POST /api/dispatch-versions/{version_id}/orders/{order_id}/sign` | 维修台签收（`prepared/planned → signed`，可带 `note`）；重复签收幂等，签收时间与签收人不改 |
+| `POST /api/dispatch-versions/{version_id}/activate` | 显式选定本版为本谱系派工版本，同谱系其他版本置 `superseded` |
+| `GET /api/dispatch/current?lineage_key=default` | 回读当前派工版本；尚未显式选版时 `active` 为 `null`（上一版仅备料未签收、新比票已到，按哪版派工仍未定） |
+
+跨版本规则：同一谱系中已 `signed` 的维修单永不改派；新版本生成时，同一物理谱架（经换号映射或声部+排练倒计时档案识别）不再生成新工单，而在 `carried_signed` 中引用原签收单。仅 `prepared` 未签收的工单不构成锁定，新版本可作为候选，直到有人 `activate` 选定。旧发布始终按原编号保存在 `runs.report` 快照中，`GET /api/runs/{old_run_id}/release` 可查到当时门槛依据与原编号清单，后续换号、新比票和选版都不会改写它。晚到记录导入为包含原记录与晚到票的新批次即可；`domain/identity.merge_late_records` 按票号与证据指纹去重，保证同一谱架在任何列表中只出现一次。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。

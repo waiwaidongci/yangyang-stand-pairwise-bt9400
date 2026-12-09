@@ -49,6 +49,13 @@ def download(run_id: UUID, _user=Depends(current_user)):
 def handoff_plan(
     run_id: UUID,
     capacity: Annotated[int, Query(ge=0, le=500)],
-    _user=Depends(current_user),
+    lineage_key: Annotated[str, Query(min_length=1, max_length=80)] = "default",
+    renumber_map_id: UUID | None = None,
+    user=Depends(current_user),
 ):
-    return exports.allocation(run_id, capacity)
+    return exports.allocation(
+        run_id, capacity,
+        lineage_key=lineage_key,
+        renumber_map_id=renumber_map_id,
+        actor_id=user["id"],
+    )

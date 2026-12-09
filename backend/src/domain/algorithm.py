@@ -6,12 +6,13 @@ import numpy as np
 from scipy.optimize import minimize
 from scipy.special import expit
 from sklearn.metrics import log_loss
-from sklearn.model_selection import GroupShuffleSplit
 
 from src.domain.numeric import number
 
 
 SEED = 524
+HOLDOUT_SPLITS = 12
+HOLDOUT_TEST_FRACTION = 0.22
 
 
 def read_profiles(rows):
@@ -66,20 +67,59 @@ def check_connected(pairs, stands):
         raise ValueError("The compared stands must form a connected ranking graph.")
 
 
+def canonical_pair_groups(rows):
+    """Assign every unordered stand pair a stable group id.
+
+    Group order follows first appearance in the observation-id sorted evidence
+    rather than lexicographic ordering of the stand labels.  When the stands are
+    officially renumbered but no evidence changes, the same physical pairs keep
+    the same group ids and therefore the same holdout partition; the reported
+    gate statistic cannot drift with the new numbering.
+    """
+    ordered = sorted(rows, key=lambda row: row["id"])
+    group_by_pair = {}
+    row_groups = []
+    for row in ordered:
+        pair_key = frozenset((row["left_stand"], row["right_stand"]))
+        group_id = group_by_pair.get(pair_key)
+        if group_id is None:
+            group_id = len(group_by_pair)
+            group_by_pair[pair_key] = group_id
+        row_groups.append(group_id)
+    return ordered, np.asarray(row_groups, dtype=np.int64), len(group_by_pair)
+
+
+def canonical_holdout_splits(row_groups, group_count):
+    """Deterministic group-level holdout candidates (fixed seed, 22% groups).
+
+    Mirrors the group shuffle proportions used before, but permutes the
+    rename-stable canonical group ids instead of lexicographically sorted pair
+    labels, so the chosen split is invariant to stand renumbering.
+    """
+    rng = np.random.RandomState(SEED)
+    holdout_group_count = max(1, int(np.ceil(HOLDOUT_TEST_FRACTION * group_count)))
+    for _ in range(HOLDOUT_SPLITS):
+        permutation = rng.permutation(group_count)
+        holdout_groups = set(permutation[:holdout_group_count].tolist())
+        holdout_mask = np.asarray([int(group in holdout_groups) for group in row_groups], dtype=bool)
+        yield np.flatnonzero(~holdout_mask), np.flatnonzero(holdout_mask)
+
+
 def evaluate(rows, params):
-    rows = sorted(rows, key=lambda row: row["id"])
-    profiles = read_profiles(rows)
-    stands = sorted(profiles)
+    ordered, group_ids, group_count = canonical_pair_groups(rows)
+    profiles = read_profiles(ordered)
+    # First-appearance order is a structural ordering of the evidence and is
+    # unchanged by a pure renumbering; this also keeps every numeric array in
+    # exactly the same column order across old and new codes.
+    stands = list(profiles)
     index = {stand: offset for offset, stand in enumerate(stands)}
-    pairs = [(r["left_stand"], r["right_stand"]) for r in rows]
-    groups = [" ".join(sorted(pair)) for pair in pairs]
-    if len(set(groups)) < 12:
+    pairs = [(r["left_stand"], r["right_stand"]) for r in ordered]
+    if group_count < 12:
         raise ValueError("Record at least twelve distinct unordered comparison pairs.")
     positions = np.asarray([(index[left], index[right]) for left, right in pairs])
-    observed = np.asarray([r["left_first"] for r in rows])
+    observed = np.asarray([r["left_first"] for r in ordered])
     check_connected(pairs, stands)
-    splitter = GroupShuffleSplit(n_splits=12, test_size=.22, random_state=SEED)
-    for train, holdout in splitter.split(positions, groups=groups):
+    for train, holdout in canonical_holdout_splits(group_ids, group_count):
         try:
             check_connected([pairs[pos] for pos in train], stands)
         except ValueError:
@@ -112,8 +152,8 @@ def evaluate(rows, params):
         "metrics": {"holdout_pair_log_loss": number(log_loss(observed[holdout], holdout_prob, labels=[0, 1])),
                     "holdout_half_probability_loss": number(-np.log(0.5)),
                     "holdout_pair_accuracy": number(np.mean((holdout_prob > .5) == observed[holdout]))},
-        "diagnostics": {"fit_unordered_pairs": len({groups[pos] for pos in train}),
-                        "holdout_unordered_pairs": len({groups[pos] for pos in holdout}),
+        "diagnostics": {"fit_unordered_pairs": len({group_ids[pos] for pos in train}),
+                        "holdout_unordered_pairs": len({group_ids[pos] for pos in holdout}),
                         "holdout_decisions": len(holdout), "ranked_stands": len(stands),
                         "centered_score_shrinkage": params.shrinkage},
         "records": records,
